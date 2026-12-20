@@ -1,32 +1,36 @@
 #!/usr/bin/env bash
 # mic-tunnel: run on your LAPTOP, the computer with the microphone. It lends that microphone to a server you SSH
-# into, so Claude Code's /voice (or any other program that records) running there hears you. It forwards the laptop's
-# sound server over SSH to $XDG_RUNTIME_DIR/mic.sock on the server; `mic-tunnel-server --setup` makes programs there
-# use it. https://github.com/bskkimm/voice-over-ssh
+# into, so voice input works there: Claude Code's /voice, Codex's /voice, or any other program that records.
+# It forwards the laptop's sound server over SSH to $XDG_RUNTIME_DIR/mic.sock on the server;
+# `mic-tunnel-server --setup` makes programs there use it. https://github.com/bskkimm/voice-over-ssh
 #
 #   mic-tunnel <ssh-host>             start the tunnel and leave it running (Ctrl+C stops it)
 #   mic-tunnel --install <ssh-host>   Linux: keep it running in the background from every login, restarting it after
 #                                     sleep or a network change (a systemd user service)
 #   mic-tunnel --uninstall            remove that background service
 #   mic-tunnel --dry-run <ssh-host>   only show which sound server it found and what it would run
-# <ssh-host> is any name ssh accepts (an alias from ~/.ssh/config, user@host, ...). Default: $MIC_TUNNEL_HOST.
+# <ssh-host> is any name ssh accepts: an alias from ~/.ssh/config, user@host, an address.
 # Sound server it lends: Linux   → PulseAudio or PipeWire ($XDG_RUNTIME_DIR/pulse/native)
 #                        Windows → WSLg's PulseAudio inside WSL2 (/mnt/wslg/PulseServer; it hears the Windows mic)
-# One laptop at a time: the one started last takes over.
-# Privacy: while it runs, programs running as you on the server can record from this microphone and play sound here.
+# One computer at a time: while one tunnel is connected, another one waits until it stops.
+# Security: while it runs, programs running as you on the server control this laptop's sound server: they can record
+# from its microphone, play sound, and change its settings. See "Privacy and security" in the README.
 set -eu
 USAGE="usage: mic-tunnel [--install | --dry-run] <ssh-host>    or: mic-tunnel --uninstall    (more: mic-tunnel --help)"
 die() { echo "mic-tunnel: $*" >&2; exit 1; }
+usage() { echo "$USAGE" >&2; exit 2; }
 MODE=
 case ${1:-} in
     --install | --uninstall | --dry-run) MODE=$1; shift ;;
     -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    -*) usage ;;
 esac
 UNIT=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mic-tunnel.service
 
 [[ -z ${SSH_CONNECTION:-} ]] || die "run this on the computer that has the microphone (your laptop), not inside an SSH session."
 
 if [[ $MODE == --uninstall ]]; then
+    (( $# == 0 )) || usage
     systemctl --user disable --now mic-tunnel.service 2>/dev/null || true
     rm -f "$UNIT"
     systemctl --user daemon-reload 2>/dev/null || true
@@ -34,9 +38,9 @@ if [[ $MODE == --uninstall ]]; then
     exit 0
 fi
 
-HOST=${1:-${MIC_TUNNEL_HOST:-}}
-if [[ -z $HOST ]]; then echo "$USAGE" >&2; exit 2; fi
-if [[ ! $HOST =~ ^[A-Za-z0-9][A-Za-z0-9_.@:-]*$ ]]; then echo "mic-tunnel: '$HOST' is not an ssh host name." >&2; exit 2; fi
+(( $# == 1 )) || usage
+HOST=$1
+[[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9_.@:-]*$ ]] || { echo "mic-tunnel: '$HOST' is not an ssh host name." >&2; exit 2; }
 
 # The laptop's sound server: an explicit unix: PULSE_SERVER (WSLg sets one), the usual per-user socket, or WSLg's.
 pulse=${PULSE_SERVER:-}; LOCAL=
@@ -45,8 +49,25 @@ for s in "${pulse#unix:}" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native" 
 done
 [[ -n $LOCAL ]] || die "no sound server found. Linux: is PulseAudio or PipeWire running? Windows: run this inside WSL2 with WSLg."
 
+# Options for every ssh call. Never share a connection from ~/.ssh/config (the forward would live in, and die with,
+# that other connection) and ignore a RemoteCommand or RequestTTY there. Give up on a dead network quickly. Without a
+# terminal (the background service), never wait at a password prompt: fail, and systemd tries again.
+SSHO=(-o ControlMaster=no -o ControlPath=none -o RemoteCommand=none -o RequestTTY=no -o ConnectTimeout=10
+      -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+[[ -t 0 ]] || SSHO+=(-o BatchMode=yes)
+# Port forwards set for this host in ~/.ssh/config would be requested too; they collide with your own ssh sessions.
+if ssh -G "$HOST" 2>/dev/null | grep -Eiq '^(localforward|remoteforward|dynamicforward) '; then
+    die "your ssh config sets port forwards for $HOST, which would collide with your own ssh sessions. Add a Host alias without them (same HostName, User and key) and use that name."
+fi
+
 if [[ $MODE == --install ]]; then
-    command -v systemctl >/dev/null || die "--install needs systemd. Without it, run: mic-tunnel $HOST"
+    systemctl --user show-environment >/dev/null 2>&1 \
+        || die "--install needs a running systemd user session. Without one, run: mic-tunnel $HOST"
+    # The service runs without a terminal, so it must log in without a password. Check that the way it will run.
+    systemd-run --user --wait --pipe --quiet ssh "${SSHO[@]}" -o BatchMode=yes "$HOST" true </dev/null \
+        || die "the background service could not log in to $HOST without a password (the ssh error is above).
+It needs a key without a passphrase, or an ssh-agent that systemd knows (systemctl --user import-environment SSH_AUTH_SOCK).
+Until then, run: mic-tunnel $HOST"
     mkdir -p "${UNIT%/*}"
     cat > "$UNIT" <<EOF
 [Unit]
@@ -55,7 +76,7 @@ Description=mic-tunnel: lend this computer's microphone to $HOST over SSH
 [Service]
 ExecStart="$(readlink -f "$0")" $HOST
 Restart=always
-RestartSec=10
+RestartSec=5
 
 [Install]
 WantedBy=default.target
@@ -68,25 +89,35 @@ EOF
     exit 0
 fi
 
-# Without a terminal (the background service) ssh must never wait at a password prompt: it fails, and systemd retries.
-SSHO=()
-[[ -t 0 ]] || SSHO=(-o BatchMode=yes)
 REMOTE='<$XDG_RUNTIME_DIR on the server>/mic.sock'
 if [[ $MODE != --dry-run ]]; then
-    # Ask the server where the socket goes, and remove one left by an earlier tunnel: sshd does not replace it.
-    # The script goes to `sh -s` through stdin, so it works whatever the login shell there is (bash, zsh, fish).
-    REMOTE=$(ssh "${SSHO[@]}" "$HOST" sh -s <<'EOF' | tail -n 1
+    # Ask the server where the socket goes. If another tunnel answers on it, say so; otherwise remove what an earlier
+    # tunnel left there (sshd does not replace it). The script goes to `sh -s` through stdin, so it works whatever
+    # the login shell there is (bash, zsh, fish).
+    REPLY=$(ssh "${SSHO[@]}" "$HOST" sh -s <<'EOF' | tail -n 1
 p="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mic.sock"
+if [ -S "$p" ] && PULSE_SERVER="unix:$p" timeout 3 pactl info >/dev/null 2>&1; then echo busy; exit 0; fi
 rm -f "$p" && printf '%s\n' "$p"
 EOF
     )
-    [[ $REMOTE == /*/mic.sock ]] || die "could not prepare the socket on $HOST."
+    if [[ $REPLY == busy ]]; then
+        [[ -t 0 ]] || sleep 25   # the background service: wait a while before systemd tries again
+        die "another mic-tunnel is connected to $HOST (from this or another computer). Stop that one first; a background mic-tunnel takes over by itself once it stops."
+    fi
+    [[ $REPLY =~ ^/[A-Za-z0-9._/-]+/mic\.sock$ ]] || die "could not prepare the socket on $HOST."
+    REMOTE=$REPLY
 fi
-FWD=(ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3
-     -R "$REMOTE:$LOCAL" "$HOST")
+# On the server a watchdog holds the session open. This laptop sends it a line every 5 s. When the lines stop for
+# 15 s (the laptop sleeps, or its network changed) or the connection ends, it deletes the socket if it is still this
+# tunnel's, so programs there use the server's own sound server at once instead of waiting on a laptop that cannot
+# answer. It also ends the session if the socket was deleted or replaced, so the background service starts afresh.
+# A socket is "this tunnel's" when its inode number and change time (in nanoseconds) are unchanged: a new socket can
+# get the same inode number back.
+WATCH='S=$1; I=$(stat -c "%i %z" "$S") || exit 1; while [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && timeout 15 head -n 1 | grep -q .; do :; done; [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && rm -f "$S"'
+FWD=(ssh "${SSHO[@]}" -o ExitOnForwardFailure=yes -R "$REMOTE:$LOCAL" "$HOST" "sh -c '$WATCH' mic-tunnel $REMOTE")
 if [[ $MODE == --dry-run ]]; then
     printf 'sound server: %s\nwould run: %s\n' "$LOCAL" "${FWD[*]}"
     exit 0
 fi
 echo "Mic tunnel to $HOST is on (sound server: $LOCAL). Ctrl+C stops it."
-exec "${FWD[@]}"
+exec "${FWD[@]}" < <(exec 2>/dev/null; while echo .; do sleep 5; done)
