@@ -32,9 +32,9 @@ voice-over-ssh carries the laptop's sound server through an SSH tunnel:
 
 | Machine | Needs |
 |---|---|
-| Laptop | Linux with PulseAudio or PipeWire (most desktops) and OpenSSH 7.6 or newer. For the background service, an SSH login without a password prompt (a key, or an ssh-agent that systemd knows). |
+| Laptop | Linux with PulseAudio or PipeWire (most desktops) and OpenSSH 7.6 or newer (tested with 8.9). For the background service, an SSH login without a password prompt (a key, or an ssh-agent that systemd knows). |
 | Server | Linux with an OpenSSH server that allows forwarding to a socket path (the default; not `DisableForwarding yes` or `AllowStreamLocalForwarding no`). PulseAudio's client tools and ALSA plugin; on Debian/Ubuntu: `sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils`. The `pulseaudio` package is what makes ALSA's default device use PulseAudio; on a PipeWire server, see [Limitations](#limitations) instead. |
-| Agent | Records through ALSA or PulseAudio. Claude Code's `/voice` also needs a claude.ai login. |
+| Agent | Records through ALSA's default device or PulseAudio. Claude Code's `/voice` also needs a claude.ai login. |
 
 Tested with an Ubuntu 22.04 server (PulseAudio 15.99, OpenSSH 8.9, systemd 249, fish and bash login shells), a Linux
 laptop (GNOME on Wayland, PulseAudio) and Claude Code 2.1. For a Windows laptop, see [Windows laptop](#windows-laptop).
@@ -100,9 +100,10 @@ again: it rewrites the service and restarts it.
   background service reconnects within about 20 s.
 - **One computer at a time.** A `mic-tunnel` started in a terminal takes the microphone over, and the tunnel it
   replaces ends. A background one never takes over: it waits until the microphone is free.
-- **Failures.** When the background service keeps failing (server down, laptop offline, microphone taken), it waits
-  longer between tries: 10 s, 20 s, and so on, up to 5 minutes, so the server does not see endless logins. To try
-  at once: `systemctl --user restart mic-tunnel`.
+- **Failures.** When the background service cannot connect (laptop offline, server down), it tries again every few
+  seconds, which costs the server nothing. When another tunnel holds the microphone, it checks again every 30 s;
+  when the server refuses the login, every 5 minutes, so the server does not see endless failed logins. To try at
+  once: `systemctl --user restart mic-tunnel`.
 
 ## Privacy and security
 
@@ -119,7 +120,8 @@ again: it rewrites the service and restarts it.
 - Audio travels inside your SSH connection. The agent's speech-to-text service then receives it, as it would on a
   local machine; Claude Code's `/voice` sends it to Anthropic.
 - The tunnel's own SSH connection never forwards your ssh-agent or X11 and never runs a `LocalCommand`, whatever your
-  `~/.ssh/config` says: it stays up all day, and those would expose your keys and screen to the server.
+  `~/.ssh/config` says. It stays up all day: forwarding would expose your keys and screen to the server, and a
+  `LocalCommand` would run at every reconnect.
 - Nothing changes system-wide: one file in your home directory on the server (`~/.config/pulse/client.conf`) and,
   with `--install`, one systemd user unit on the laptop.
 
@@ -130,7 +132,7 @@ again: it rewrites the service and restarts it.
   the same way. Untested.
 - **Antigravity CLI (Gemini)**: it has [its own way](https://antigravity.google/docs/cli/commands/voice/) to use your
   local microphone over SSH, so you may not need this. Untested together.
-- **Anything else** that records through ALSA or PulseAudio on the server: `mic-tunnel-server --check --level` tells
+- **Anything else** that records through ALSA's default device or PulseAudio on the server: `mic-tunnel-server --check --level` tells
   you whether sound arrives the way most of them record.
 
 ## Windows laptop
@@ -149,13 +151,14 @@ the text into your terminal, and it reaches the server like typing.
 
 | Symptom | Cause and fix |
 |---|---|
-| `--check`: "no laptop connected" | `mic-tunnel` is not running on the laptop. There: `systemctl --user status mic-tunnel`. |
+| `--check`: "no laptop connected" | `mic-tunnel` is not running on the laptop, or it is waiting to try again. There, `systemctl --user status mic-tunnel` shows its last message. |
 | `--check`: "the laptop does not answer" | The laptop is asleep or changing networks. Wait about 20 s. |
-| The service log says "another mic-tunnel holds the microphone" | Another computer, or a terminal run, has it. The background tunnel takes over after that one stops. To take over now, run `mic-tunnel myserver` in a terminal. |
+| The service log says "another mic-tunnel holds the microphone" | Another computer, or a terminal run, has it. The background tunnel takes over within about 35 s after that one stops. To take over now, run `mic-tunnel myserver` in a terminal. |
+| The service log says "refused the login" | The server no longer accepts this laptop's key (or its host key changed). Fix that, then `systemctl --user restart mic-tunnel`. |
 | `mic-tunnel --install`: "the background service could not use myserver" | Either it cannot log in without a password (use a key without a passphrase, or make your ssh-agent known to systemd: `systemctl --user import-environment SSH_AUTH_SOCK`), or the server does not allow forwarding a socket (next row). Run `--install` again afterwards; it repeats the check. Or keep `mic-tunnel myserver` running in a terminal. |
 | "remote port forwarding failed for listen path …/mic.sock" | The server's sshd does not allow forwarding to a socket path (`DisableForwarding yes`, `AllowStreamLocalForwarding no`), or your runtime directory there is missing (`echo $XDG_RUNTIME_DIR` there). Ask the server's administrator. |
-| `mic-tunnel`: "your ssh config sets port forwards" | They would collide with your own ssh sessions. Add a Host alias without `LocalForward`, `RemoteForward` and `DynamicForward` (same HostName, User and key), and use that name. If they come from `Host *`, leave the alias out there (`Host * !myserver-mic`). |
-| "Protocol error" | A program on the server reaches the tunnel without this client.conf (another user, sudo, a container, or a `PULSE_CLIENTCONFIG` pointing elsewhere), so it tries shared memory, which cannot cross SSH. Run it as yourself. If client.conf itself was edited, run `mic-tunnel-server --setup`. |
+| `mic-tunnel`: "your ssh config sets port forwards" (the background service stops) | They would collide with your own ssh sessions. Add a Host alias without `LocalForward`, `RemoteForward` and `DynamicForward` (same HostName, User and key), and use that name. If they come from `Host *`, leave the alias out there (`Host * !myserver-mic`). |
+| "Protocol error" | A program on the server reaches the tunnel without this client.conf (through sudo, from a container, or with a `PULSE_CLIENTCONFIG` pointing elsewhere), so it tries shared memory, which cannot cross SSH. Run it as yourself. If client.conf itself was edited, run `mic-tunnel-server --setup`. |
 | "Access denied" | The laptop's sound server wants a cookie (rare). Copy the laptop's `~/.config/pulse/cookie` to the server and add `cookie-file = <its path>` to `~/.config/pulse/client.conf`; `--setup` keeps that line. |
 | The level check reports silence | The laptop's microphone is muted, or another input is selected in the laptop's sound settings. |
 | The level check says "No audio arrived" | ALSA's default device does not go to PulseAudio on the server. Run `mic-tunnel-server --setup` and follow its warnings. |
@@ -164,15 +167,19 @@ the text into your terminal, and it reaches the server like typing.
 
 ## How it works
 
-1. `mic-tunnel` (laptop) asks the server, with `ssh myserver sh -s`, for `$XDG_RUNTIME_DIR/mic.sock`, and removes
-   a socket file an earlier tunnel left there (sshd does not replace one). Run in the background, it first asks
-   whether another tunnel is connected (its watchdog runs, or its socket answers) and, if so, waits.
-2. It runs `ssh -R <that path>:<the laptop's sound server socket> myserver <watchdog>`. The laptop sends the watchdog
-   a line every 5 s. If the lines stop for 15 s, or the connection ends, the watchdog deletes the socket, but only if
-   it is still this tunnel's (same inode and change time). It also ends the session when the socket was replaced.
+1. `mic-tunnel` (laptop) asks the server, with `ssh myserver sh -s`, for `$XDG_RUNTIME_DIR/mic.sock`. Run in the
+   background, it also asks whether another tunnel is connected (its watchdog runs, or its socket answers) and, if
+   so, waits. Run in a terminal, it takes over.
+2. It runs `ssh -R <a new name next to mic.sock>:<the laptop's sound server socket> myserver <watchdog>`. The
+   watchdog first renames the new socket onto mic.sock in one step, so a takeover never leaves mic.sock missing, and
+   a socket an earlier tunnel left there is simply replaced (sshd itself would not replace it). The laptop then sends
+   the watchdog a line every 5 s. If the lines stop for 15 s, or the connection ends, the watchdog deletes the
+   socket, but only if it is still this tunnel's (same inode and change time). It also ends the session when the
+   socket was replaced.
 3. On the laptop, ssh is stopped when the session ends, and after a gap of 15 s in the lines (the laptop slept), so
    the background service starts a new tunnel instead of keeping a useless one. SSH keep-alives every 5 s end a dead
-   connection within 15 s. A tunnel that fails before it has been up 15 s makes the next try wait longer.
+   connection within 15 s. In the background, systemd starts a new try 5 s later; a busy microphone waits 30 s
+   first, and a refused login 5 minutes.
 4. Every ssh call ignores connection sharing, agent and X11 forwarding, `LocalCommand`, `RemoteCommand` and
    `RequestTTY` from your `~/.ssh/config`, gives up on a dead network after 10 s and, without a terminal, never
    waits at a password prompt.
