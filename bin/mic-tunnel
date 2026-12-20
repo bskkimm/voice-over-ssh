@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # mic-tunnel: run on your LAPTOP, the computer with the microphone. It lends that microphone to a server you SSH
-# into, so voice input works there: Claude Code's /voice, Codex's /voice, or any other program that records.
-# It forwards the laptop's sound server over SSH to $XDG_RUNTIME_DIR/mic.sock on the server;
-# `mic-tunnel-server --setup` makes programs there use it. https://github.com/bskkimm/voice-over-ssh
+# into, so voice input of coding agents there can use it: Claude Code's /voice (tested), and other programs that
+# record through ALSA's default device or PulseAudio. It forwards the laptop's sound server over SSH to
+# $XDG_RUNTIME_DIR/mic.sock on the server; `mic-tunnel-server --setup` makes programs there use it.
+# https://github.com/bskkimm/voice-over-ssh
 #
 #   mic-tunnel <ssh-host>             start the tunnel and leave it running (Ctrl+C stops it)
 #   mic-tunnel --install <ssh-host>   Linux: keep it running in the background from every login, restarting it after
@@ -12,7 +13,8 @@
 # <ssh-host> is any name ssh accepts: an alias from ~/.ssh/config, user@host, an address.
 # Sound server it lends: Linux   → PulseAudio or PipeWire ($XDG_RUNTIME_DIR/pulse/native)
 #                        Windows → WSLg's PulseAudio inside WSL2 (/mnt/wslg/PulseServer; it hears the Windows mic)
-# One computer at a time: while one tunnel is connected, another one waits until it stops.
+# One computer at a time: a tunnel started in a terminal takes the microphone over; a background one waits until it
+# is free.
 # Security: while it runs, programs running as you on the server control this laptop's sound server: they can record
 # from its microphone, play sound, and change its settings. See "Privacy and security" in the README.
 set -eu
@@ -43,17 +45,19 @@ HOST=$1
 [[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9_.@:-]*$ ]] || { echo "mic-tunnel: '$HOST' is not an ssh host name." >&2; exit 2; }
 
 # The laptop's sound server: an explicit unix: PULSE_SERVER (WSLg sets one), the usual per-user socket, or WSLg's.
+RTL=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 pulse=${PULSE_SERVER:-}; LOCAL=
-for s in "${pulse#unix:}" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native" /mnt/wslg/PulseServer; do
+for s in "${pulse#unix:}" "$RTL/pulse/native" /mnt/wslg/PulseServer; do
     if [[ -n $s && -S $s ]]; then LOCAL=$s; break; fi
 done
 [[ -n $LOCAL ]] || die "no sound server found. Linux: is PulseAudio or PipeWire running? Windows: run this inside WSL2 with WSLg."
 
-# Options for every ssh call. Never share a connection from ~/.ssh/config (the forward would live in, and die with,
-# that other connection) and ignore a RemoteCommand or RequestTTY there. Give up on a dead network quickly. Without a
-# terminal (the background service), never wait at a password prompt: fail, and systemd tries again.
-SSHO=(-o ControlMaster=no -o ControlPath=none -o RemoteCommand=none -o RequestTTY=no -o ConnectTimeout=10
-      -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+# Options for every ssh call, whatever ~/.ssh/config says. No agent or X11 forwarding and no LocalCommand: this
+# connection stays up all day. No shared connection: the forward would live in, and die with, that other connection.
+# No RemoteCommand or RequestTTY. Give up on a dead network quickly. Without a terminal (the background service),
+# never wait at a password prompt: fail, and try again later.
+SSHO=(-a -x -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o RemoteCommand=none -o RequestTTY=no
+      -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 [[ -t 0 ]] || SSHO+=(-o BatchMode=yes)
 # Port forwards set for this host in ~/.ssh/config would be requested too; they collide with your own ssh sessions.
 if ssh -G "$HOST" 2>/dev/null | grep -Eiq '^(localforward|remoteforward|dynamicforward) '; then
@@ -63,11 +67,12 @@ fi
 if [[ $MODE == --install ]]; then
     systemctl --user show-environment >/dev/null 2>&1 \
         || die "--install needs a running systemd user session. Without one, run: mic-tunnel $HOST"
-    # The service runs without a terminal, so it must log in without a password. Check that the way it will run.
-    systemd-run --user --wait --pipe --quiet ssh "${SSHO[@]}" -o BatchMode=yes "$HOST" true </dev/null \
-        || die "the background service could not log in to $HOST without a password (the ssh error is above).
-It needs a key without a passphrase, or an ssh-agent that systemd knows (systemctl --user import-environment SSH_AUTH_SOCK).
-Until then, run: mic-tunnel $HOST"
+    # The service runs without a terminal, so it must log in without a password, and the server must let it forward a
+    # socket. Check both the way the service will run: a test socket in /tmp on the server, removed at once.
+    check=/tmp/mic-tunnel-check.$$.sock
+    systemd-run --user --wait --pipe --quiet --collect ssh "${SSHO[@]}" -o BatchMode=yes -o ExitOnForwardFailure=yes \
+        -R "$check:$LOCAL" "$HOST" "rm -f $check" </dev/null \
+        || die "the background service could not use $HOST (the ssh error is above). Either it cannot log in without a password: it needs a key without a passphrase, or an ssh-agent that systemd knows (systemctl --user import-environment SSH_AUTH_SOCK). Or the server's sshd does not allow forwarding a socket (DisableForwarding, AllowStreamLocalForwarding no). Until then, run: mic-tunnel $HOST"
     mkdir -p "${UNIT%/*}"
     cat > "$UNIT" <<EOF
 [Unit]
@@ -89,21 +94,31 @@ EOF
     exit 0
 fi
 
+# In the background, a tunnel that fails quickly waits longer before each new try (10 s, 20 s, ... up to 5 min), so a
+# problem that does not go away costs few logins on the server. A tunnel that stays up for 15 s resets this.
+FAILS=$RTL/mic-tunnel.failures
+if [[ $MODE != --dry-run && ! -t 0 ]]; then
+    n=$(cat "$FAILS" 2>/dev/null) || n=0
+    [[ $n =~ ^[0-9]+$ ]] || n=0
+    (( n == 0 )) || sleep $(( n < 6 ? 5 << n : 300 ))
+    echo $(( n + 1 )) > "$FAILS"
+fi
+
 REMOTE='<$XDG_RUNTIME_DIR on the server>/mic.sock'
 if [[ $MODE != --dry-run ]]; then
-    # Ask the server where the socket goes. If another tunnel answers on it, say so; otherwise remove what an earlier
-    # tunnel left there (sshd does not replace it). The script goes to `sh -s` through stdin, so it works whatever
-    # the login shell there is (bash, zsh, fish).
-    REPLY=$(ssh "${SSHO[@]}" "$HOST" sh -s <<'EOF' | tail -n 1
+    # Ask the server where the socket goes, and remove what an earlier tunnel left there (sshd does not replace it).
+    # In a terminal ("take") that also takes the microphone over from another tunnel; in the background ("wait"), the
+    # answer is "busy" while another tunnel is connected: its watchdog runs, or its socket answers.
+    # The script goes to `sh -s` through stdin, so it works whatever the login shell there is (bash, zsh, fish).
+    WHEN=wait; [[ ! -t 0 ]] || WHEN=take
+    REPLY=$(ssh "${SSHO[@]}" "$HOST" sh -s "$WHEN" <<'EOF' | tail -n 1
 p="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mic.sock"
-if [ -S "$p" ] && PULSE_SERVER="unix:$p" timeout 3 pactl info >/dev/null 2>&1; then echo busy; exit 0; fi
+if [ "$1" = wait ] && { pgrep -u "$(id -u)" -f "mic-tunnel $p\$" >/dev/null 2>&1 ||
+    { [ -S "$p" ] && PULSE_SERVER="unix:$p" timeout 3 pactl info >/dev/null 2>&1; }; }; then echo busy; exit 0; fi
 rm -f "$p" && printf '%s\n' "$p"
 EOF
     )
-    if [[ $REPLY == busy ]]; then
-        [[ -t 0 ]] || sleep 25   # the background service: wait a while before systemd tries again
-        die "another mic-tunnel is connected to $HOST (from this or another computer). Stop that one first; a background mic-tunnel takes over by itself once it stops."
-    fi
+    [[ $REPLY != busy ]] || die "another mic-tunnel holds the microphone on $HOST; trying again later."
     [[ $REPLY =~ ^/[A-Za-z0-9._/-]+/mic\.sock$ ]] || die "could not prepare the socket on $HOST."
     REMOTE=$REPLY
 fi
@@ -120,4 +135,12 @@ if [[ $MODE == --dry-run ]]; then
     exit 0
 fi
 echo "Mic tunnel to $HOST is on (sound server: $LOCAL). Ctrl+C stops it."
-exec "${FWD[@]}" < <(exec 2>/dev/null; while echo .; do sleep 5; done)
+# After exec, $$ is ssh. The line sender stops ssh after a gap of 15 s or more (the laptop slept, so the server has
+# already ended the session), and after 15 s up it resets the background retry wait. ssh's output goes through a
+# reader that stops ssh when the session ends: by itself ssh would keep running while any program on the server still
+# holds a connection through the tunnel, with no socket left there and nothing restarting it. The pipes are opened on
+# named descriptors and closed before exec, so ssh holds no second copy that would hide the end from the reader.
+exec {beat}< <(exec 2>/dev/null; up=0; while s=$SECONDS; echo .; do
+                   sleep 5; (( SECONDS - s < 15 )) || kill $$; (( ++up != 3 )) || rm -f "$FAILS"; done)
+exec {end}> >(exec {beat}<&-; cat; kill $$ 2>/dev/null)
+exec "${FWD[@]}" <&"$beat" >&"$end" {beat}<&- {end}>&-
