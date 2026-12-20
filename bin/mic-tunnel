@@ -20,6 +20,8 @@
 set -eu
 USAGE="usage: mic-tunnel [--install | --dry-run] <ssh-host>    or: mic-tunnel --uninstall    (more: mic-tunnel --help)"
 die() { echo "mic-tunnel: $*" >&2; exit 1; }
+# A problem that trying again cannot fix: the background service stops (RestartPreventExitStatus=3) and shows it.
+fatal() { echo "mic-tunnel: $*" >&2; exit 3; }
 usage() { echo "$USAGE" >&2; exit 2; }
 MODE=
 case ${1:-} in
@@ -29,7 +31,7 @@ case ${1:-} in
 esac
 UNIT=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mic-tunnel.service
 
-[[ -z ${SSH_CONNECTION:-} ]] || die "run this on the computer that has the microphone (your laptop), not inside an SSH session."
+[[ -z ${SSH_CONNECTION:-} ]] || fatal "run this on the computer that has the microphone (your laptop), not inside an SSH session."
 
 if [[ $MODE == --uninstall ]]; then
     (( $# == 0 )) || usage
@@ -61,7 +63,7 @@ SSHO=(-a -x -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o 
 [[ -t 0 ]] || SSHO+=(-o BatchMode=yes)
 # Port forwards set for this host in ~/.ssh/config would be requested too; they collide with your own ssh sessions.
 if ssh -G "$HOST" 2>/dev/null | grep -Eiq '^(localforward|remoteforward|dynamicforward) '; then
-    die "your ssh config sets port forwards for $HOST, which would collide with your own ssh sessions. Add a Host alias without them (same HostName, User and key) and use that name."
+    fatal "your ssh config sets port forwards for $HOST, which would collide with your own ssh sessions. Add a Host alias without them (same HostName, User and key) and use that name."
 fi
 
 if [[ $MODE == --install ]]; then
@@ -82,6 +84,7 @@ Description=mic-tunnel: lend this computer's microphone to $HOST over SSH
 ExecStart="$(readlink -f "$0")" $HOST
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=3
 
 [Install]
 WantedBy=default.target
@@ -94,53 +97,62 @@ EOF
     exit 0
 fi
 
-# In the background, a tunnel that fails quickly waits longer before each new try (10 s, 20 s, ... up to 5 min), so a
-# problem that does not go away costs few logins on the server. A tunnel that stays up for 15 s resets this.
-FAILS=$RTL/mic-tunnel.failures
-if [[ $MODE != --dry-run && ! -t 0 ]]; then
-    n=$(cat "$FAILS" 2>/dev/null) || n=0
-    [[ $n =~ ^[0-9]+$ ]] || n=0
-    (( n == 0 )) || sleep $(( n < 6 ? 5 << n : 300 ))
-    echo $(( n + 1 )) > "$FAILS"
-fi
-
 REMOTE='<$XDG_RUNTIME_DIR on the server>/mic.sock'
 if [[ $MODE != --dry-run ]]; then
-    # Ask the server where the socket goes, and remove what an earlier tunnel left there (sshd does not replace it).
-    # In a terminal ("take") that also takes the microphone over from another tunnel; in the background ("wait"), the
-    # answer is "busy" while another tunnel is connected: its watchdog runs, or its socket answers.
+    # Ask the server where the socket goes. In the background ("wait"), the answer is "busy" while another tunnel is
+    # connected: its watchdog runs, or its socket answers. A terminal run ("take") does not ask: it takes the
+    # microphone over. Something at that path that is not a socket is left alone.
     # The script goes to `sh -s` through stdin, so it works whatever the login shell there is (bash, zsh, fish).
-    WHEN=wait; [[ ! -t 0 ]] || WHEN=take
-    REPLY=$(ssh "${SSHO[@]}" "$HOST" sh -s "$WHEN" <<'EOF' | tail -n 1
+    WHEN=wait; [[ ! -t 0 ]] || WHEN=take; errf=$(mktemp)
+    REPLY=$(ssh "${SSHO[@]}" "$HOST" sh -s "$WHEN" 2>"$errf" <<'EOF' | tail -n 1
 p="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/mic.sock"
-if [ "$1" = wait ] && { pgrep -u "$(id -u)" -f "mic-tunnel $p\$" >/dev/null 2>&1 ||
+if [ "$1" = wait ] && { timeout 3 pgrep -u "$(id -u)" -f "^sh -c T=.1; S=.2; .* mic-tunnel [^ ]* $p\$" >/dev/null 2>&1 ||
     { [ -S "$p" ] && PULSE_SERVER="unix:$p" timeout 3 pactl info >/dev/null 2>&1; }; }; then echo busy; exit 0; fi
-rm -f "$p" && printf '%s\n' "$p"
+{ [ ! -e "$p" ] || [ -S "$p" ]; } && printf '%s\n' "$p"
 EOF
     )
-    [[ $REPLY != busy ]] || die "another mic-tunnel holds the microphone on $HOST; trying again later."
-    [[ $REPLY =~ ^/[A-Za-z0-9._/-]+/mic\.sock$ ]] || die "could not prepare the socket on $HOST."
+    err=$(cat "$errf") || true; rm -f "$errf"
+    [[ -z $err ]] || echo "$err" >&2
+    # In the background, systemd starts this again 5 s after it ends. That is right when the network is down: the
+    # server sees nothing. Two cases reach the server's sshd on every try, so they wait longer first.
+    if [[ $REPLY == busy ]]; then   # only in the background: a terminal run takes over instead
+        echo "mic-tunnel: another mic-tunnel holds the microphone on $HOST; trying again in 30 s." >&2
+        sleep 30; exit 1
+    fi
+    if [[ ! $REPLY =~ ^/[A-Za-z0-9._/-]+/mic\.sock$ ]]; then
+        if [[ ! -t 0 && $err =~ Permission\ denied|Host\ key\ verification\ failed ]]; then
+            echo "mic-tunnel: $HOST refused the login; trying again in 5 minutes, so the server does not see endless failed logins." >&2
+            sleep 300
+        fi
+        die "could not prepare the socket on $HOST."
+    fi
     REMOTE=$REPLY
 fi
-# On the server a watchdog holds the session open. This laptop sends it a line every 5 s. When the lines stop for
+# The forward goes to a new socket name first, and the watchdog renames it onto mic.sock in one step: a tunnel that
+# takes over never leaves mic.sock missing, and a socket an earlier tunnel left there is simply replaced (sshd itself
+# would not replace it).
+# On the server the watchdog then holds the session open. This laptop sends it a line every 5 s. When the lines stop for
 # 15 s (the laptop sleeps, or its network changed) or the connection ends, it deletes the socket if it is still this
 # tunnel's, so programs there use the server's own sound server at once instead of waiting on a laptop that cannot
 # answer. It also ends the session if the socket was deleted or replaced, so the background service starts afresh.
 # A socket is "this tunnel's" when its inode number and change time (in nanoseconds) are unchanged: a new socket can
 # get the same inode number back.
-WATCH='S=$1; I=$(stat -c "%i %z" "$S") || exit 1; while [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && timeout 15 head -n 1 | grep -q .; do :; done; [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && rm -f "$S"'
-FWD=(ssh "${SSHO[@]}" -o ExitOnForwardFailure=yes -R "$REMOTE:$LOCAL" "$HOST" "sh -c '$WATCH' mic-tunnel $REMOTE")
+WATCH='T=$1; S=$2; mv -fT "$T" "$S" || exit 1; I=$(stat -c "%i %z" "$S") || exit 1; while [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && timeout 15 head -n 1 | grep -q .; do :; done; [ "$(stat -c "%i %z" "$S" 2>/dev/null)" = "$I" ] && rm -f "$S"'
+NEW=$REMOTE.new$RANDOM$RANDOM
+FWD=(ssh "${SSHO[@]}" -o ExitOnForwardFailure=yes -R "$NEW:$LOCAL" "$HOST" "sh -c '$WATCH' mic-tunnel $NEW $REMOTE")
 if [[ $MODE == --dry-run ]]; then
     printf 'sound server: %s\nwould run: %s\n' "$LOCAL" "${FWD[*]}"
     exit 0
 fi
 echo "Mic tunnel to $HOST is on (sound server: $LOCAL). Ctrl+C stops it."
-# After exec, $$ is ssh. The line sender stops ssh after a gap of 15 s or more (the laptop slept, so the server has
-# already ended the session), and after 15 s up it resets the background retry wait. ssh's output goes through a
-# reader that stops ssh when the session ends: by itself ssh would keep running while any program on the server still
-# holds a connection through the tunnel, with no socket left there and nothing restarting it. The pipes are opened on
-# named descriptors and closed before exec, so ssh holds no second copy that would hide the end from the reader.
-exec {beat}< <(exec 2>/dev/null; up=0; while s=$SECONDS; echo .; do
-                   sleep 5; (( SECONDS - s < 15 )) || kill $$; (( ++up != 3 )) || rm -f "$FAILS"; done)
+# After exec, $$ is ssh. These timings belong together: a line every 5 s, the watchdog's 15 s timeout, the 15 s gap
+# check below, and ssh's keep-alives (5 s x 3).
+# The line sender stops ssh after a gap of 15 s or more between lines: the laptop slept (bash's SECONDS follows the
+# wall clock, which jumps across a suspend; sleep does not count suspended time), so the server has already ended the
+# session. ssh's output goes through a reader that stops ssh when the session ends: by itself ssh would keep running
+# while any program on the server still holds a connection through the tunnel, with no socket left there and nothing
+# restarting it. The pipes are opened on named descriptors and closed before exec, so ssh holds no second copy that
+# would hide the end from the reader.
+exec {beat}< <(exec 2>/dev/null; while s=$SECONDS; echo .; do sleep 5; (( SECONDS - s < 15 )) || kill $$; done)
 exec {end}> >(exec {beat}<&-; cat; kill $$ 2>/dev/null)
 exec "${FWD[@]}" <&"$beat" >&"$end" {beat}<&- {end}>&-
