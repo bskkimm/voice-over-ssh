@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# mic-tunnel-server: run on the SERVER you SSH into. After --setup, programs there (Claude Code's /voice included)
+# record from your laptop's microphone whenever `mic-tunnel` runs on the laptop, and use this machine's own sound
+# server otherwise. https://github.com/bskkimm/voice-over-ssh
+#
+#   mic-tunnel-server --setup           once: write ~/.config/pulse/client.conf (an existing one is kept as a backup)
+#   mic-tunnel-server [--check]         is a laptop connected? prints its name and its default microphone
+#   mic-tunnel-server --check --level   also records 2 s through ALSA "default", the path Claude Code records from,
+#                                       and prints the sound level (the audio is not saved)
+#   mic-tunnel-server --uninstall       undo --setup, and put back the earlier client.conf if there was one
+# How: programs record through ALSA and PulseAudio's client library, which reads client.conf for every new
+# connection, so programs that were already running pick it up too. The file lists the tunnel's socket first and
+# this machine's own sound server second, and turns off shared memory, which cannot cross an SSH connection.
+set -eu
+RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+SOCK=$RT/mic.sock
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/pulse/client.conf
+BACKUP=$CONF.before-mic-tunnel
+MARK='# Written by mic-tunnel-server'
+die() { echo "mic-tunnel-server: $*" >&2; exit 1; }
+ours() { [[ -f $CONF ]] && grep -qF "$MARK" "$CONF"; }
+
+case ${1:---check} in
+--setup)
+    mkdir -p "${CONF%/*}"
+    if [[ -e $CONF ]] && ! ours; then
+        [[ ! -e $BACKUP ]] || die "both $CONF and $BACKUP exist. Merge or remove one, then run --setup again."
+        mv "$CONF" "$BACKUP"
+        echo "Kept your existing client.conf as $BACKUP (--uninstall puts it back)."
+    fi
+    cat > "$CONF" <<EOF
+$MARK (https://github.com/bskkimm/voice-over-ssh). Undo: mic-tunnel-server --uninstall
+# Try the laptop's sound server first (the socket a running mic-tunnel creates), then this machine's own.
+default-server = unix:$SOCK unix:$RT/pulse/native
+# The SSH tunnel carries bytes only, so audio must go through the connection, not shared memory.
+# Without these two lines, connections through the tunnel fail with "Protocol error".
+enable-shm = no
+enable-memfd = no
+EOF
+    echo "Wrote $CONF."
+    command -v pactl >/dev/null || echo "Warning: pactl is missing, so --check cannot work (Debian/Ubuntu: sudo apt install pulseaudio-utils)." >&2
+    plugin=$(ls /usr/lib/*/alsa-lib/libasound_module_pcm_pulse.so /usr/lib*/alsa-lib/libasound_module_pcm_pulse.so 2>/dev/null || true)
+    [[ -n $plugin ]] || echo "Warning: ALSA's PulseAudio plugin was not found; Claude Code records through ALSA and may not reach the laptop (Debian/Ubuntu: sudo apt install libasound2-plugins)." >&2
+    if ls /etc/alsa/conf.d/99-pipewire-default.conf /usr/share/alsa/alsa.conf.d/99-pipewire-default.conf >/dev/null 2>&1; then
+        echo "Warning: ALSA's default device goes to PipeWire here, which does not read client.conf. This case is untested; see Limitations in the README." >&2
+    fi
+    echo "Next: run mic-tunnel on your laptop, then check here with: mic-tunnel-server --check --level"
+    ;;
+--uninstall)
+    if ours; then rm -f "$CONF"; echo "Removed $CONF."; else echo "$CONF was not written by mic-tunnel-server; left as it is."; fi
+    if [[ -e $BACKUP && ! -e $CONF ]]; then mv "$BACKUP" "$CONF"; echo "Put back your earlier client.conf."; fi
+    ;;
+--check)
+    ours || die "not set up yet. Run: mic-tunnel-server --setup"
+    command -v pactl >/dev/null || die "pactl is missing (Debian/Ubuntu: sudo apt install pulseaudio-utils)."
+    info=$(timeout 5 pactl info 2>/dev/null) || true
+    [[ $info == *"Server String: unix:$SOCK"* ]] || die "no laptop connected. On the laptop, run: mic-tunnel <this server's ssh name>"
+    echo "Laptop connected: $(sed -n 's/^Host Name: //p' <<<"$info") · microphone: $(sed -n 's/^Default Source: //p' <<<"$info")"
+    if [[ ${2:-} == --level ]]; then
+        command -v arecord >/dev/null || die "arecord is missing (Debian/Ubuntu: sudo apt install alsa-utils)."
+        echo "Recording 2 s through ALSA \"default\", the path Claude Code records from (the audio is not saved)..."
+        timeout 8 arecord -q -D default -f S16_LE -r 16000 -c 1 -d 2 -t raw | od -An -v -td2 | awk '
+            { for (i = 1; i <= NF; i++) { v = $i < 0 ? -$i : $i; if (v > peak) peak = v; sum += $i * $i; n++ } }
+            END {
+                if (!n) { print "No audio arrived."; exit 1 }
+                printf "Got %.1f s of audio: peak %d of 32768, rms %.1f%s\n", n / 16000, peak, sqrt(sum / n),
+                       peak ? "" : " (all silence: is the laptop microphone muted?)"
+            }'
+    fi
+    ;;
+-h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" ;;
+*) die "unknown option '$1'. See: mic-tunnel-server --help" ;;
+esac
