@@ -20,8 +20,8 @@ its microphone and speakers) through an SSH tunnel:
 - When the laptop sleeps or goes offline, new recordings on the server fall back to the server's own sound server
   within 15 s. Once the laptop is back, the background service (Setup step 2) reconnects within about 20 s.
 - Two bash scripts. Nothing runs on the server but the tunnel's own SSH session and its small watchdog.
-- While it runs, programs on the server control your laptop's sound server, not only its microphone: read
-  [Privacy and security](#privacy-and-security) first.
+- While it runs, programs running as your user on the server control your laptop's sound server, not only its
+  microphone: read [Privacy and security](#privacy-and-security) first.
 
 ## Requirements
 
@@ -47,10 +47,11 @@ chmod +x ~/.local/bin/mic-tunnel-server
 ~/.local/bin/mic-tunnel-server --setup
 ```
 
-Each "Warning:" line names a missing package or setting; install it and run `--setup` again. On Debian/Ubuntu, this
-installs all of them at once: `sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils`.
-(`pulseaudio` is what sends ALSA's default device to PulseAudio. On a PipeWire server, such as an Ubuntu 24.04 desktop
-install, leave it out: see [Limitations](#limitations).)
+Each "Warning:" line names a missing package or setting; install or fix it, then run `--setup` again. On
+Debian/Ubuntu, this installs all of them at once, plus `alsa-utils` for the check in step 3:
+`sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils`. (`pulseaudio` is what sends ALSA's
+default device to PulseAudio. On a PipeWire server, such as an Ubuntu 24.04 desktop install, leave it out: see
+[Limitations](#limitations).)
 
 **2. On the laptop**, install `mic-tunnel` and start the tunnel:
 
@@ -65,7 +66,7 @@ chmod +x ~/.local/bin/mic-tunnel
 `--install` first checks that the background service can log in without a password and forward a socket, and says
 what to do if not.
 
-**3. On the server**, check that sound arrives:
+**3. On the server**, check that sound arrives, and speak while it records:
 
 ```console
 $ ~/.local/bin/mic-tunnel-server --check --level
@@ -74,7 +75,7 @@ Recording 2 s through ALSA's "default" device, which most recording programs use
 Got 2.0 s of audio: peak 2401 of 32768, rms 147.9
 ```
 
-Speak while it records: any peak above 0 means sound arrives.
+Any peak above 0 means sound arrives.
 
 **4. Talk.** In Claude Code, turn voice on once with `/voice`, then hold Space, speak, and let go. If the recording
 stops while you still hold Space (key repeats can arrive unevenly over SSH), switch to `/voice tap`: tap Space to
@@ -112,8 +113,8 @@ replaces ends. A background one never takes over: it waits until the microphone 
   (`/run/user/<uid>`, mode 0700). The server's administrators (root) can. Audio travels inside your SSH connection;
   the agent's speech-to-text service then receives it, as it would on a local machine (Claude Code's `/voice` sends
   it to Anthropic).
-- The tunnel's SSH connection stays up all day, so it never lets the server use your SSH keys or see your screen (no
-  agent or X11 forwarding) and never runs a `LocalCommand` at each reconnect, whatever your `~/.ssh/config` says.
+- The tunnel's SSH connection, which stays up all day, never lets the server use your SSH keys or see your screen
+  (no agent or X11 forwarding) and never runs your `LocalCommand`, whatever your `~/.ssh/config` says.
 - Nothing changes system-wide: one file in your home directory on the server (`~/.config/pulse/client.conf`, which
   tells programs there to try the tunnel first) and, with `--install`, one systemd user unit on the laptop.
 
