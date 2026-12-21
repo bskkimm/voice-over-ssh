@@ -2,38 +2,29 @@
 
 Talk to coding agents that run on a server you reach over SSH. voice-over-ssh lends the server the microphone of
 the laptop you are sitting at, so voice input works there: Claude Code's `/voice` (tested), and other programs that
-record through ALSA's default device or PulseAudio, such as Codex CLI's `/voice` (untested).
+record through ALSA's default device or PulseAudio (not yet Codex CLI: see [Limitations](#limitations)).
 
 Voice input records on the computer where the agent runs. Over SSH that is the server, which has no microphone, so
 for example [Claude Code's `/voice` does not work in SSH sessions](https://code.claude.com/docs/en/voice-dictation).
-voice-over-ssh carries the laptop's sound server through an SSH tunnel:
+voice-over-ssh carries the laptop's sound server to the server through an SSH tunnel:
 
 ```
- laptop (you are here)                         server (the agents run here)
- ─────────────────────                         ────────────────────────────
- microphone                                    agent /voice   (any pane, any session)
-     │                                             │  records through ALSA → PulseAudio's client library
- PulseAudio / PipeWire  ◄═════ SSH tunnel ═════  $XDG_RUNTIME_DIR/mic.sock
-                               (mic-tunnel)        ▲
-                                                   └─ ~/.config/pulse/client.conf: "try mic.sock first"
-                                                      (written by mic-tunnel-server --setup)
+ laptop (you are here)                                server (the agents run here)
+ microphone → PulseAudio / PipeWire  ◄═══ SSH tunnel ═══  agent /voice, in any pane or session
 ```
 
-- Works in every session on the server, including sessions that were already running: no restart.
-- Not tied to one agent: anything on the server that records through ALSA's default device or PulseAudio uses the
-  laptop's microphone.
-- Made for many panes and agents (tmux, Zellij): talk in whichever pane you are in.
+- Works in every pane and session on the server (tmux, Zellij), including ones that were already running: no restart.
 - Uses whatever input the laptop has selected: its built-in microphone or a headset.
-- When the laptop goes away (sleep, a network change, Ctrl+C), the server stops using the tunnel within 15 s, and
-  new recordings there fall back to the server's own sound server.
-- Two bash scripts. No daemon on the server: only the tunnel's own SSH session and its small watchdog.
+- When the laptop sleeps or leaves, new recordings on the server fall back to its own sound server within 15 s.
+  After the laptop is back, the background service reconnects within about 20 s.
+- Two bash scripts. Nothing runs on the server but the tunnel's own SSH session and its small watchdog.
 
 ## Requirements
 
 | Machine | Needs |
 |---|---|
 | Client (the laptop or desktop PC you sit at) | Linux with PulseAudio or PipeWire (the default on most desktop Linux installs) and OpenSSH 7.6 or newer (tested with 8.9). For the background service, an SSH login without a password prompt (a key, or an ssh-agent that systemd knows). |
-| Server | Linux with an OpenSSH server that allows forwarding to a socket path (the default; not `DisableForwarding yes` or `AllowStreamLocalForwarding no`). PulseAudio's client tools and ALSA plugin; on Debian/Ubuntu: `sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils`. The `pulseaudio` package is what makes ALSA's default device use PulseAudio; on a PipeWire server, see [Limitations](#limitations) instead. |
+| Server | Linux with an OpenSSH server that allows forwarding to a socket path (the default), and PulseAudio's client tools and ALSA plugin, which [Setup](#setup) step 1 installs. |
 | Agent | Records through ALSA's default device or PulseAudio. Claude Code's `/voice` also needs a claude.ai login. |
 
 Tested with an Ubuntu 22.04 server (PulseAudio 15.99, OpenSSH 8.9, systemd 249, fish and bash login shells), a Linux
@@ -43,9 +34,12 @@ laptop (GNOME on Wayland, PulseAudio) and Claude Code 2.1. For a Windows laptop,
 
 Below, replace `myserver` with the name you use in `ssh myserver`.
 
-**1. On the server**, install `mic-tunnel-server` and set it up once:
+**1. On the server**, install PulseAudio's client tools and ALSA plugin, then `mic-tunnel-server`, and set it up
+once. The `apt` line is for Debian/Ubuntu; on a PipeWire server, leave `pulseaudio` out of it and see
+[Limitations](#limitations).
 
 ```sh
+sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils
 mkdir -p ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/bskkimm/voice-over-ssh/main/bin/mic-tunnel-server -o ~/.local/bin/mic-tunnel-server
 chmod +x ~/.local/bin/mic-tunnel-server
@@ -78,7 +72,7 @@ Got 2.0 s of audio: peak 2401 of 32768, rms 147.9
 
 **4. Talk.** In Claude Code, turn voice on once with `/voice`, then hold Space, speak, and let go. If the recording
 stops while you still hold Space (key repeats can arrive unevenly over SSH), switch to `/voice tap`: tap Space to
-start, and tap again to stop and send. In other agents, use their own voice input (untested).
+start, and tap again to stop and send.
 
 On many distributions `~/.local/bin` is on your PATH from your next login; until then, type the full paths as above.
 To update later, run the same `curl` lines again, and on the laptop run `~/.local/bin/mic-tunnel --install myserver`
@@ -90,20 +84,13 @@ again: it rewrites the service and restarts it.
 |---|---|
 | See whether the tunnel runs (laptop) | `systemctl --user status mic-tunnel` |
 | Pause it until the next login (laptop) | `systemctl --user stop mic-tunnel` |
-| Start it again (laptop) | `systemctl --user start mic-tunnel` |
+| Start it again, or reconnect at once (laptop) | `systemctl --user restart mic-tunnel` |
 | Stop starting it at login (laptop) | `mic-tunnel --uninstall` |
 | Check from the server | `mic-tunnel-server --check --level` |
 | Undo the server setup | `mic-tunnel-server --uninstall` |
 
-- **Sleep and network changes.** Within 15 s of the laptop sleeping or losing its network, the server stops using
-  the tunnel, so new recordings there do not wait on a laptop that cannot answer. After the laptop is back, the
-  background service reconnects within about 20 s.
-- **One computer at a time.** A `mic-tunnel` started in a terminal takes the microphone over, and the tunnel it
-  replaces ends. A background one never takes over: it waits until the microphone is free.
-- **Failures.** When the background service cannot connect (laptop offline, server down), it tries again every few
-  seconds, which costs the server nothing. When another tunnel holds the microphone, it checks again every 30 s;
-  when the server refuses the login, every 5 minutes, so the server does not see endless failed logins. To try at
-  once: `systemctl --user restart mic-tunnel`.
+**One computer at a time.** A `mic-tunnel` started in a terminal takes the microphone over, and the tunnel it
+replaces ends. A background one never takes over: it waits until the microphone is free.
 
 ## Privacy and security
 
@@ -112,28 +99,16 @@ again: it rewrites the service and restarts it.
   microphone, and load sound-server modules. A module can make the laptop serve its microphone to its local network,
   and stays loaded after the tunnel stops.
 - So use the tunnel only toward a server you trust, and pause it (`systemctl --user stop mic-tunnel`) while agents
-  there work unattended on untrusted input such as web pages, issues or other people's code.
-- If in doubt, list the modules on the laptop with `pactl list modules short`, and restart its sound server
+  there work unattended on untrusted input such as web pages, issues or other people's code. If in doubt, list the
+  modules on the laptop with `pactl list modules short`, and restart its sound server
   (`systemctl --user restart pipewire-pulse`, or `pulseaudio -k`).
 - Other users on the server cannot reach the socket: it is in your private runtime directory (`/run/user/<uid>`,
-  mode 0700). The server's administrators (root) can.
-- Audio travels inside your SSH connection. The agent's speech-to-text service then receives it, as it would on a
-  local machine; Claude Code's `/voice` sends it to Anthropic.
-- The tunnel's own SSH connection never forwards your ssh-agent or X11 and never runs a `LocalCommand`, whatever your
-  `~/.ssh/config` says. It stays up all day: forwarding would expose your keys and screen to the server, and a
-  `LocalCommand` would run at every reconnect.
-- Nothing changes system-wide: one file in your home directory on the server (`~/.config/pulse/client.conf`) and,
-  with `--install`, one systemd user unit on the laptop.
-
-## Other agents
-
-- **Claude Code**: tested, as above.
-- **Codex CLI**: it has a `/voice` mode. If it records through ALSA, as it appears to on Linux, it uses the tunnel
-  the same way. Untested.
-- **Antigravity CLI (Gemini)**: it has [its own way](https://antigravity.google/docs/cli/commands/voice/) to use your
-  local microphone over SSH, so you may not need this. Untested together.
-- **Anything else** that records through ALSA's default device or PulseAudio on the server: `mic-tunnel-server --check --level` tells
-  you whether sound arrives the way most of them record.
+  mode 0700). The server's administrators (root) can. Audio travels inside your SSH connection; the agent's
+  speech-to-text service then receives it, as it would on a local machine (Claude Code's `/voice` sends it to
+  Anthropic).
+- The tunnel's SSH connection never forwards your ssh-agent or X11 and never runs a `LocalCommand`, whatever your
+  `~/.ssh/config` says. Nothing changes system-wide: one file in your home directory on the server
+  (`~/.config/pulse/client.conf`) and, with `--install`, one systemd user unit on the laptop.
 
 ## Windows laptop
 
@@ -167,6 +142,9 @@ the text into your terminal, and it reaches the server like typing.
 
 ## How it works
 
+<details>
+<summary>The tunnel, its watchdog, and the one file it changes on the server</summary>
+
 1. `mic-tunnel` (laptop) asks the server, with `ssh myserver sh -s`, for `$XDG_RUNTIME_DIR/mic.sock`. Run in the
    background, it also asks whether another tunnel is connected (its watchdog runs, or its socket answers) and, if
    so, waits. Run in a terminal, it takes over.
@@ -179,7 +157,7 @@ the text into your terminal, and it reaches the server like typing.
 3. On the laptop, ssh is stopped when the session ends, and after a gap of 15 s in the lines (the laptop slept), so
    the background service starts a new tunnel instead of keeping a useless one. SSH keep-alives every 5 s end a dead
    connection within 15 s. In the background, systemd starts a new try 5 s later; a busy microphone waits 30 s
-   first, and a refused login 5 minutes.
+   first, and a refused login 5 minutes, so the server does not see endless failed logins.
 4. Every ssh call ignores connection sharing, agent and X11 forwarding, `LocalCommand`, `RemoteCommand` and
    `RequestTTY` from your `~/.ssh/config`, gives up on a dead network after 10 s and, without a terminal, never
    waits at a password prompt.
@@ -197,9 +175,15 @@ the text into your terminal, and it reaches the server like typing.
 6. Programs record through ALSA. Its `default` device goes to PulseAudio's client library, which reads client.conf
    for every new connection. That is why sessions that were already running work without a restart.
 
+</details>
+
 ## Limitations
 
 - Tested only as listed under [Requirements](#requirements).
+- Other agents: **Codex CLI**'s `/voice` fails over the tunnel in our test (Codex CLI 0.179.0): after about 2 s it
+  shows "voice audio session stopped unexpectedly" ([openai/codex#63800](https://github.com/openai/codex/issues/63800)).
+  **Antigravity CLI (Gemini)** has [its own way](https://antigravity.google/docs/cli/commands/voice/) to use your
+  local microphone over SSH, so you may not need this there; untested together.
 - On servers where ALSA's `default` device goes to PipeWire directly (for example Ubuntu 24.04 desktop installs),
   client.conf is not read; `--setup` warns about it. Untested: putting the lines `pcm.!default pulse` and
   `ctl.!default pulse` in `~/.asoundrc` there should send it through PulseAudio's client library. Do not install the
@@ -211,6 +195,9 @@ the text into your terminal, and it reaches the server like typing.
 - macOS laptops are not supported yet: macOS has no PulseAudio unless you install one.
 
 ## For AI agents setting this up
+
+<details>
+<summary>Step-by-step instructions for a coding agent, each step with a check</summary>
 
 Any coding agent can follow these steps. Do them in order; each ends with a check.
 
@@ -246,6 +233,8 @@ Any coding agent can follow these steps. Do them in order; each ends with a chec
 
 Never run `mic-tunnel` on the server, never print PulseAudio cookie files, and never load modules or change settings
 on the laptop's sound server.
+
+</details>
 
 ## License
 
