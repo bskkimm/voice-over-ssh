@@ -32,7 +32,7 @@ voice-over-ssh carries the laptop's sound server through an SSH tunnel:
 
 | Machine | Needs |
 |---|---|
-| Client (laptop or desktop PC) | Linux with PulseAudio or PipeWire (most desktops) and OpenSSH 7.6 or newer (tested with 8.9). For the background service, an SSH login without a password prompt (a key, or an ssh-agent that systemd knows). |
+| Client (the laptop or desktop PC you sit at) | Linux with PulseAudio or PipeWire (the default on most desktop Linux installs) and OpenSSH 7.6 or newer (tested with 8.9). For the background service, an SSH login without a password prompt (a key, or an ssh-agent that systemd knows). |
 | Server | Linux with an OpenSSH server that allows forwarding to a socket path (the default; not `DisableForwarding yes` or `AllowStreamLocalForwarding no`). PulseAudio's client tools and ALSA plugin; on Debian/Ubuntu: `sudo apt install pulseaudio pulseaudio-utils libasound2-plugins alsa-utils`. The `pulseaudio` package is what makes ALSA's default device use PulseAudio; on a PipeWire server, see [Limitations](#limitations) instead. |
 | Agent | Records through ALSA's default device or PulseAudio. Claude Code's `/voice` also needs a claude.ai login. |
 
