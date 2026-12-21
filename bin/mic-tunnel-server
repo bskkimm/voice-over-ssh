@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mic-tunnel-server: run on the SERVER you SSH into. After --setup, programs there that record through ALSA's default
-# device or PulseAudio (Claude Code's /voice: tested; other agents' voice input: untested) use your laptop's
-# microphone whenever `mic-tunnel` runs on the laptop, and this machine's own sound server otherwise.
+# device or PulseAudio use your laptop's microphone whenever `mic-tunnel` runs on the laptop, and this machine's own
+# sound server otherwise. Claude Code's /voice: tested. Codex CLI's /voice: fails (see Limitations in the README).
 # https://github.com/bskkimm/voice-over-ssh
 #
 #   mic-tunnel-server --setup           once: write ~/.config/pulse/client.conf (an existing one is kept as a backup,
